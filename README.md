@@ -15,7 +15,7 @@ Auf dem Handy öffnen, einmal „Installation aus unbekannten Quellen“ erlaube
 | `js/content.js` | Wortschatz und Sätze (DE → EN/NL). Neue Zeilen nur **anhängen**, die Zeilennummer ist die ID des gespeicherten Fortschritts. |
 | `js/grammar.js` | Grammatik-Module und Dialoge |
 | `js/app.js` | App-Logik (Lernplan, Wiederholungen, alle Modi) |
-| `js/native.js` | Nur Android: Anmeldung und Speichern (Supabase), Sprachausgabe, Zurück-Taste |
+| `js/native.js` | Nur Android: Sprachausgabe, Zurück-Taste (optional Anmeldung über ein eigenes Supabase-Projekt) |
 | `index.html` | Oberfläche und Design |
 
 Dieselbe App läuft auch als Artifact auf claude.ai (Anmeldung über das Claude-Konto).
@@ -26,6 +26,8 @@ Jeder Push auf `main` baut über GitHub Actions ([android.yml](.github/workflows
 
 Lokal: `npm install`, `npm test`, `npm run build:app`.
 
-## Datenbank
+## Speicherung
 
-Tabelle `sprachcoach_progress` (eine Zeile pro Konto, nur für das eigene Konto les- und schreibbar): siehe [supabase/sprachcoach.sql](supabase/sprachcoach.sql).
+Die Android-App speichert den Fortschritt **nur lokal auf dem Handy** (bleibt bei Updates erhalten). Backup: Einstellungen › Sicherungscode kopieren.
+
+Optional lässt sich später eine Anmeldung mit Online-Speicherung einschalten: eigenes Supabase-Projekt anlegen, [supabase/sprachcoach.sql](supabase/sprachcoach.sql) ausführen und URL + publishable key in `js/config.native.js` eintragen.
