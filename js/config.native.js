@@ -1,5 +1,6 @@
-// Öffentliche Supabase-Zugangsdaten (der anon-Schlüssel ist absichtlich öffentlich; Zugriff regeln die Datenbank-Regeln).
+// Öffentliche Zugangsdaten des eigenen Supabase-Projekts "sprachcoach" (der anon-/publishable-Schlüssel ist absichtlich öffentlich;
+// den Zugriff regeln die Datenbank-Regeln in supabase/sprachcoach.sql). Leer = App läuft ohne Anmeldung, Fortschritt nur auf dem Handy.
 window.SC_CONFIG = {
-  "url": "https://rvdyegobwsupgvdwtczi.supabase.co",
-  "anon": "sb_publishable_cO7YR8MEPpxs4T9aGxNX8Q_6wJ5XlHN"
+  "url": "",
+  "anon": ""
 };

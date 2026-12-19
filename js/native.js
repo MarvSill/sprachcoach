@@ -6,7 +6,9 @@
   const Plugins = window.Capacitor?.Plugins || {};
   const TABLE = 'sprachcoach_progress';
   const SKIP = 'sprachcoach.skipLogin';
-  const sb = window.supabase.createClient(cfg.url, cfg.anon, { auth: { persistSession: true, autoRefreshToken: true, storageKey: 'sprachcoach-auth' } });
+  // Ohne eingetragenes Supabase-Projekt: keine Anmeldung, alles bleibt auf dem Handy.
+  const cloudOn = !!(cfg.url && cfg.anon && window.supabase);
+  const sb = cloudOn ? window.supabase.createClient(cfg.url, cfg.anon, { auth: { persistSession: true, autoRefreshToken: true, storageKey: 'sprachcoach-auth' } }) : null;
   let user = null, resolved = false, resolveReady;
   const readyP = new Promise(r => { resolveReady = u => { if (!resolved) { resolved = true; r(u); } }; });
 
@@ -27,7 +29,7 @@
   #login .skip{min-height:48px;color:var(--mute);font-weight:700;text-decoration:underline}`;
 
   function showLogin() {
-    if (document.getElementById('login')) return;
+    if (!cloudOn || document.getElementById('login')) return;
     if (!document.getElementById('loginCss')) { const s = document.createElement('style'); s.id = 'loginCss'; s.textContent = css; document.head.appendChild(s); }
     let mode = 'in';
     const el = document.createElement('div'); el.id = 'login';
@@ -74,11 +76,12 @@
   }
 
   async function start() {
+    if (!cloudOn) { resolveReady(null); return; }
     try { const { data } = await sb.auth.getSession(); user = data.session?.user || null; } catch (e) { user = null; }
     let skip = false; try { skip = !!localStorage.getItem(SKIP); } catch (e) { }
     if (user || skip) resolveReady(user); else showLogin();
   }
-  sb.auth.onAuthStateChange((_ev, session) => { user = session?.user || null; });
+  sb?.auth.onAuthStateChange((_ev, session) => { user = session?.user || null; });
 
   // Vorlesen mit der Android-Sprachausgabe
   const TTSP = Plugins.TextToSpeech;
@@ -97,6 +100,7 @@
 
   window.SCNative = {
     ready: () => readyP,
+    canLogin: cloudOn,
     email: () => user?.email || '',
     async load() {
       const { data, error } = await sb.from(TABLE).select('profile,p_en,p_nl').eq('user_id', user.id).maybeSingle();
@@ -109,7 +113,7 @@
     },
     speak, stop: () => TTSP?.stop?.().catch(() => { }),
     showLogin,
-    async logout() { try { await sb.auth.signOut(); } catch (e) { } try { localStorage.removeItem(SKIP); } catch (e) { } },
+    async logout() { try { await sb?.auth.signOut(); } catch (e) { } try { localStorage.removeItem(SKIP); } catch (e) { } },
   };
   start();
 })();
