@@ -294,21 +294,44 @@ function checkAch(flags = {}) {
 
 // ---------- Audio, Diktat, KI ----------
 let TTS = null, DICT = null, AI = null;
+// Vorlesen: Jede Ansage bekommt eine Nummer. Nur die neueste darf sprechen – alte, unterbrochene Ansagen
+// werden nie nachgeholt (sonst hört man Wörter von früheren Aufgaben).
+let speakSeq = 0;
+function stopSpeak() {
+  speakSeq++;
+  try { TTS?.stop?.(); } catch (e) { }
+  try { window.SCNative?.stop?.(); } catch (e) { }
+  try { window.speechSynthesis?.cancel(); } catch (e) { }
+}
 async function speak(text, opt = {}) {
   text = speakText(text); if (!text) return;
+  const id = ++speakSeq;
   const rate = opt.slow ? 0.75 : S.settings.rate;
+  const L = LANGS[opt.lang || lang()];
   if (TTS) {
-    try { await TTS.speak(text, { language: LANGS[opt.lang || lang()].tts, rate, ...(opt.voice ? { voice: opt.voice } : {}) }); return; }
-    catch (e) { if (e?.code === 'not_granted') TTS = null; if (e?.code === 'viewer_stopped') return; }
+    try { await TTS.speak(text, { language: L.tts, rate, ...(opt.voice ? { voice: opt.voice } : {}) }); return; }
+    catch (e) {
+      if (e?.code === 'not_granted') TTS = null;
+      // Unterbrochen oder veraltet: nichts nachholen. Nur wenn Claude-Vorlesen gar nicht geht, Ersatz nutzen.
+      if (id !== speakSeq || TTS) return;
+    }
   }
-  if (window.SCNative) { try { await window.SCNative.speak(text, LANGS[opt.lang || lang()].sr, rate); } catch (e) { } return; }
+  if (id !== speakSeq) return;
+  if (window.SCNative) { try { await window.SCNative.speak(text, L.sr, rate); } catch (e) { } return; }
   if (!('speechSynthesis' in window)) return;
+  const ss = window.speechSynthesis;
+  try { ss.cancel(); } catch (e) { }
+  await new Promise(r => setTimeout(r, 60)); // iOS/Safari: cancel() braucht einen Moment, sonst bleibt die Warteschlange
+  if (id !== speakSeq) return;
   return new Promise(res => {
     try {
-      const u = new SpeechSynthesisUtterance(text); u.lang = LANGS[opt.lang || lang()].sr; u.rate = rate;
-      const v = speechSynthesis.getVoices().find(v => v.lang.replace('_', '-').toLowerCase().startsWith(u.lang.slice(0, 2)));
-      if (v) u.voice = v; u.onend = res; u.onerror = res;
-      speechSynthesis.cancel(); speechSynthesis.speak(u);
+      if (ss.speaking || ss.pending) ss.cancel();
+      const u = new SpeechSynthesisUtterance(text); u.lang = L.sr; u.rate = rate;
+      const v = ss.getVoices().find(v => v.lang.replace('_', '-').toLowerCase().startsWith(u.lang.slice(0, 2)));
+      if (v) u.voice = v;
+      u.onstart = () => { if (id !== speakSeq) ss.cancel(); };
+      u.onend = res; u.onerror = res;
+      ss.speak(u);
       setTimeout(res, 8000);
     } catch (e) { res(); }
   });
@@ -626,6 +649,7 @@ function next() {
   if (P.cfg.gen && P.i >= P.q.length) { const nq = P.cfg.gen(); if (nq) P.q.push(nq); }
   while (P.i < P.q.length && P.q[P.i].c && P.known.has(P.q[P.i].c.id) && P.q[P.i].type !== 'intro') P.i++;
   if (P.i >= P.q.length) return finish();
+  stopSpeak();
   P.cur = P.q[P.i]; P.qT = Date.now(); P.done = false; P.hint = false;
   const total = P.cfg.total || (P.cfg.gen ? 0 : P.q.length);
   $('#plProg').style.width = (P.cfg.time ? (1 - (P.end - Date.now()) / (P.cfg.time * 1000)) * 100 : pct(P.i, total)) + '%';
@@ -754,7 +778,7 @@ function render(q) {
       const ds = distract(c, 3, 'de'); const arr = shuffle([c, ...ds]);
       body.innerHTML = `${label('ear', 'Hör zu: Was bedeutet das?')}<div class="row" style="justify-content:center;gap:12px;margin:18px 0"><button class="btn" data-act="say" data-text="${esc(c.t)}" style="width:96px;height:96px;border-radius:28px">${ic('speaker')}</button><button class="btn ghost" data-act="say" data-slow="1" data-text="${esc(c.t)}" style="width:64px;height:64px;border-radius:20px" aria-label="Langsam">${ic('turtle')}</button></div>${optsHtml(arr.map(x => x.de))}`;
       bindOpts(arr.map(x => x.de), arr.indexOf(c));
-      setTimeout(() => speak(c.t), 250);
+      { const q0 = P.cur; setTimeout(() => { if (P.cur === q0 && !P.done && $("#player").classList.contains("on")) speak(c.t); }, 250); }
       break;
     }
     case 'tf': {
@@ -777,7 +801,7 @@ function render(q) {
       foot.innerHTML = `<button class="btn block" data-act="check" id="checkBtn">Prüfen</button>`;
       const inp = $('#ans'); setTimeout(() => inp.focus(), 60);
       inp.onkeydown = e => { if (e.key === 'Enter') { e.preventDefault(); checkType(); } };
-      if (dict) setTimeout(() => speak(c.t), 250);
+      if (dict) { const q0 = P.cur; setTimeout(() => { if (P.cur === q0 && !P.done && $("#player").classList.contains("on")) speak(c.t); }, 250); }
       break;
     }
     case 'cloze': {
@@ -958,7 +982,7 @@ function nextReviewText() {
 }
 function closePlayer() {
   clearInterval(P.tick); P.ended = true;
-  try { TTS?.stop?.(); window.SCNative?.stop?.(); window.speechSynthesis?.cancel?.(); } catch (e) { }
+  stopSpeak();
   $('#player').classList.remove('on'); document.body.style.overflow = '';
   route();
 }
@@ -1137,7 +1161,7 @@ function renderOnb() {
 
 // ---------- Sheets ----------
 function openSheet(html) { const s = $('#sheet'); s.innerHTML = '<div class="grab"></div>' + html; s.scrollTop = 0; $('#scrim').classList.add('on'); requestAnimationFrame(() => s.classList.add('on')); }
-function closeSheet() { $('#sheet').classList.remove('on'); $('#scrim').classList.remove('on'); }
+function closeSheet() { if ($('#sheet').classList.contains('on')) stopSpeak(); $('#sheet').classList.remove('on'); $('#scrim').classList.remove('on'); }
 function dots(c) { const s = stage(c); return `<span class="dots" title="${STAGE_NAME[s]}">${[1, 2, 3, 4].map(k => `<i class="${s >= k ? 'f' : ''}"></i>`).join('')}</span>`; }
 function openMod(id) {
   const M = cat().modById[id]; if (!M) return;
@@ -1161,11 +1185,13 @@ function openDlg(id) {
     ${D.q.map((q, qi) => `<div style="margin-top:12px"><p class="small"><b>${esc(q[0])}</b></p><div class="opts" style="margin-top:8px" data-q="${qi}">${q[1].map((o, oi) => `<button class="opt" data-act="dlgAns" data-id="${D.id}" data-q="${qi}" data-o="${oi}">${esc(o)}</button>`).join('')}</div></div>`).join('')}`);
 }
 async function playDialog(D) {
+  const run = playDialog.run = (playDialog.run || 0) + 1;
   const lines = $$('#dlg button');
   for (let i = 0; i < D.lines.length; i++) {
     if (!$('#sheet').classList.contains('on')) return;
     lines.forEach(l => l.classList.remove('speaking')); lines[i]?.classList.add('speaking');
     await speak(D.lines[i][1], { voice: D.lines[i][0] === 'A' ? 'airy' : 'rounded' });
+    if (playDialog.run !== run) return;
   }
   lines.forEach(l => l.classList.remove('speaking'));
   LS().dlg[D.id] = dkey(); save(lang()); checkAch();
@@ -1325,7 +1351,7 @@ const ACT = {
   onbPlace: el => { const s = +el.dataset.s; closeSheet(); if (s < 0) { LS().onb = true; LS().place = 'A0'; save(lang(), 'p'); checkAch(); location.hash = '#lernen'; route(); toast('Los geht’s! Starte mit dem Tagestraining.'); return; } startPlacement(s); },
   dlgPlay: el => playDialog(DIALOGS[lang()].find(d => d.id === el.dataset.id)),
   dlgTr: () => $('#dlg').classList.toggle('tr'),
-  dlgLine: el => { el.classList.toggle('show'); const D = DIALOGS[lang()].find(d => d.id === el.dataset.id); speak(D.lines[+el.dataset.i][1], { voice: D.lines[+el.dataset.i][0] === 'A' ? 'airy' : 'rounded' }); },
+  dlgLine: el => { playDialog.run = (playDialog.run || 0) + 1; el.classList.toggle('show'); const D = DIALOGS[lang()].find(d => d.id === el.dataset.id); speak(D.lines[+el.dataset.i][1], { voice: D.lines[+el.dataset.i][0] === 'A' ? 'airy' : 'rounded' }); },
   dlgAns: el => { const D = DIALOGS[lang()].find(d => d.id === el.dataset.id); const qi = +el.dataset.q, oi = +el.dataset.o; const box = el.parentElement; if (box.classList.contains('locked')) return; box.classList.add('locked'); const ok = oi === D.q[qi][2]; el.classList.add(ok ? 'ok' : 'bad'); if (!ok) box.children[D.q[qi][2]].classList.add('ok'); const d = day(); d[ok ? 'ok' : 'bad']++; if (ok) addXP(10); const q = LS().qs.lesen ||= [0, 0]; q[ok ? 0 : 1]++; LS().dlg[D.id] = dkey(); save('p', lang()); checkAch(); },
 };
 document.addEventListener('click', e => {
@@ -1378,5 +1404,5 @@ window.claude?.hot?.snapshot?.(() => ({ tab: location.hash }));
 applySettings();
 route();
 initCaps();
-if (window.__SC_TEST) window.__T = { cat, checkTyped, clozeOf, buildOf, distract, anagramOf, core, norm, qFor, setLang: l => { S.settings.lang = l; }, cats };
+if (window.__SC_TEST) window.__T = { cur: () => P.cur, cat, checkTyped, clozeOf, buildOf, distract, anagramOf, core, norm, qFor, setLang: l => { S.settings.lang = l; }, cats };
 })();

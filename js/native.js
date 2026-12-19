@@ -85,10 +85,10 @@
 
   // Vorlesen mit der Android-Sprachausgabe
   const TTSP = Plugins.TextToSpeech;
+  // queueStrategy 0 = vorherige Ansage sofort abbrechen (nichts in die Warteschlange)
   async function speak(text, langCode, rate) {
     if (!TTSP) return;
-    try { await TTSP.stop(); } catch (e) { }
-    await TTSP.speak({ text, lang: langCode, rate: rate || 1, pitch: 1, volume: 1, category: 'ambient' });
+    await TTSP.speak({ text, lang: langCode, rate: rate || 1, pitch: 1, volume: 1, category: 'ambient', queueStrategy: 0 });
   }
 
   // Zurück-Taste
