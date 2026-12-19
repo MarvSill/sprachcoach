@@ -1,0 +1,69 @@
+# Baut die Android-App (APK) und stellt sie unter Releases > "Android-App" zum Download bereit.
+name: Android-App bauen
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: android
+  cancel-in-progress: true
+
+jobs:
+  android:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+      - run: npm ci
+      - name: Lernstoff prüfen
+        run: npm test
+      - name: Web-Teil bauen und ins Android-Projekt kopieren
+        run: npm run build:app
+      - name: Signatur-Schlüssel
+        env:
+          KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_B64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+        run: |
+          if [ -n "$KEYSTORE_B64" ]; then
+            echo "$KEYSTORE_B64" | base64 -d > "$RUNNER_TEMP/sprachcoach.p12"
+            echo "SC_KEYSTORE_FILE=$RUNNER_TEMP/sprachcoach.p12" >> "$GITHUB_ENV"
+            echo "SC_KEYSTORE_PASSWORD=$KEYSTORE_PASSWORD" >> "$GITHUB_ENV"
+            echo "SC_KEY_ALIAS=$KEY_ALIAS" >> "$GITHUB_ENV"
+          else
+            echo "::warning::Kein Signatur-Schlüssel hinterlegt: es wird eine Test-Version gebaut (Updates brauchen dann eine Neuinstallation)."
+          fi
+      - name: APK bauen
+        env:
+          SC_VERSION_CODE: ${{ github.run_number }}
+          SC_VERSION_NAME: 1.0.${{ github.run_number }}
+        run: |
+          cd android
+          chmod +x gradlew
+          if [ -n "$SC_KEYSTORE_FILE" ]; then
+            ./gradlew assembleRelease --no-daemon
+            cp app/build/outputs/apk/release/app-release.apk ../sprachcoach.apk
+          else
+            ./gradlew assembleDebug --no-daemon
+            cp app/build/outputs/apk/debug/app-debug.apk ../sprachcoach.apk
+          fi
+      - name: Als Download bereitstellen
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          NOTES="Sprachcoach für Android, Version 1.0.${{ github.run_number }} ($(date -u +%Y-%m-%d)). Auf dem Handy sprachcoach.apk herunterladen und öffnen (einmal „Installation aus unbekannten Quellen“ erlauben). Neuere Versionen einfach über die alte installieren – dein Fortschritt bleibt erhalten."
+          gh release view android-app >/dev/null 2>&1 || gh release create android-app --title "Android-App" --notes "$NOTES" --latest
+          gh release upload android-app sprachcoach.apk --clobber
+          gh release edit android-app --notes "$NOTES"

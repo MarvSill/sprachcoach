@@ -1,0 +1,9 @@
+{
+  "appId": "ch.sprachcoach.app",
+  "appName": "Sprachcoach",
+  "webDir": "www",
+  "backgroundColor": "#ffffff",
+  "plugins": {
+    "SystemBars": { "style": "DARK" }
+  }
+}

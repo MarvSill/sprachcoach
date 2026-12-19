@@ -1,0 +1,23 @@
+{
+  "name": "sprachcoach",
+  "private": true,
+  "version": "1.0.0",
+  "description": "Sprachcoach: Englisch und Niederländisch lernen (Deutsch als Ausgangssprache).",
+  "scripts": {
+    "build:web": "node scripts/build-web.mjs",
+    "build:app": "node scripts/build-web.mjs && cap sync android",
+    "test": "node scripts/check-content.mjs"
+  },
+  "dependencies": {
+    "@capacitor-community/text-to-speech": "^9.0.0",
+    "@capacitor/android": "^9.2.0",
+    "@capacitor/app": "^9.0.0",
+    "@capacitor/core": "^9.2.0",
+    "@fontsource/plus-jakarta-sans": "^5.3.1",
+    "@supabase/supabase-js": "^2.120.1"
+  },
+  "devDependencies": {
+    "@capacitor/assets": "^4.0.0",
+    "@capacitor/cli": "^9.2.0"
+  }
+}

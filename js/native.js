@@ -1,0 +1,115 @@
+// Nur in der Android-App geladen (siehe scripts/build-web.mjs).
+// Anmeldung + Speichern über Supabase, Vorlesen über die Android-Sprachausgabe, Zurück-Taste.
+(() => {
+  'use strict';
+  const cfg = window.SC_CONFIG || {};
+  const Plugins = window.Capacitor?.Plugins || {};
+  const TABLE = 'sprachcoach_progress';
+  const SKIP = 'sprachcoach.skipLogin';
+  const sb = window.supabase.createClient(cfg.url, cfg.anon, { auth: { persistSession: true, autoRefreshToken: true, storageKey: 'sprachcoach-auth' } });
+  let user = null, resolved = false, resolveReady;
+  const readyP = new Promise(r => { resolveReady = u => { if (!resolved) { resolved = true; r(u); } }; });
+
+  const css = `
+  #login{position:fixed;inset:0;z-index:100;background:var(--bg);overflow-y:auto;padding:calc(var(--sat) + 40px) 22px calc(var(--sab) + 30px)}
+  #login .box{max-width:420px;margin:0 auto;display:grid;gap:14px}
+  #login .logo{width:76px;height:76px;border-radius:22px;background:#2b5cff;display:grid;place-items:center;color:#fff;font-weight:800;font-size:30px;position:relative}
+  #login .logo i{position:absolute;right:-8px;bottom:-8px;width:34px;height:34px;border-radius:12px;background:#f26300;border:4px solid var(--bg)}
+  #login h1{font-size:32px;margin-top:8px}
+  #login label{font-size:13px;font-weight:700;color:var(--mute);display:grid;gap:6px}
+  #login input{min-height:54px;border-radius:14px;border:2px solid var(--line);background:var(--bg);padding:0 14px;font-size:17px;color:var(--ink)}
+  #login input:focus{border-color:#2b5cff;outline:none}
+  #login .tabs2{display:grid;grid-template-columns:1fr 1fr;background:var(--card);border-radius:14px;padding:4px}
+  #login .tabs2 button{min-height:44px;border-radius:11px;font-weight:800}
+  #login .tabs2 button.on{background:var(--bg);box-shadow:0 1px 4px rgba(0,0,0,.12)}
+  #login .err{color:var(--bad);font-size:14px;font-weight:600;min-height:20px}
+  #login .ok{color:var(--ok)}
+  #login .skip{min-height:48px;color:var(--mute);font-weight:700;text-decoration:underline}`;
+
+  function showLogin() {
+    if (document.getElementById('login')) return;
+    if (!document.getElementById('loginCss')) { const s = document.createElement('style'); s.id = 'loginCss'; s.textContent = css; document.head.appendChild(s); }
+    let mode = 'in';
+    const el = document.createElement('div'); el.id = 'login';
+    el.innerHTML = `<form class="box" id="loginForm" novalidate>
+      <div class="logo">Aa<i></i></div>
+      <h1>Sprachcoach</h1>
+      <p class="mute">Englisch und Niederländisch lernen. Melde dich an, damit dein Fortschritt sicher gespeichert ist – auch auf einem neuen Handy.</p>
+      <div class="tabs2"><button type="button" data-m="in" class="on">Anmelden</button><button type="button" data-m="up">Konto erstellen</button></div>
+      <label>E-Mail<input id="lgMail" type="email" autocomplete="email" inputmode="email" required></label>
+      <label>Passwort<input id="lgPw" type="password" autocomplete="current-password" minlength="6" required></label>
+      <div class="err" id="lgErr" role="alert"></div>
+      <button class="btn block" id="lgBtn" type="submit">Anmelden</button>
+      <button class="skip" type="button" id="lgSkip">Ohne Konto weiter</button>
+    </form>`;
+    document.body.appendChild(el);
+    const $ = id => document.getElementById(id);
+    el.querySelectorAll('.tabs2 button').forEach(b => b.onclick = () => {
+      mode = b.dataset.m; el.querySelectorAll('.tabs2 button').forEach(x => x.classList.toggle('on', x === b));
+      $('lgBtn').textContent = mode === 'in' ? 'Anmelden' : 'Konto erstellen';
+      $('lgPw').autocomplete = mode === 'in' ? 'current-password' : 'new-password'; $('lgErr').textContent = '';
+    });
+    $('lgSkip').onclick = () => { try { localStorage.setItem(SKIP, '1'); } catch (e) { } el.remove(); resolveReady(null); };
+    $('loginForm').onsubmit = async e => {
+      e.preventDefault();
+      const email = $('lgMail').value.trim(), password = $('lgPw').value;
+      const err = $('lgErr'); err.classList.remove('ok');
+      if (!/^\S+@\S+\.\S+$/.test(email)) { err.textContent = 'Bitte eine gültige E-Mail eingeben.'; return; }
+      if (password.length < 6) { err.textContent = 'Das Passwort braucht mindestens 6 Zeichen.'; return; }
+      $('lgBtn').disabled = true; err.textContent = mode === 'in' ? 'Anmelden …' : 'Konto wird erstellt …';
+      try {
+        const r = mode === 'in' ? await sb.auth.signInWithPassword({ email, password }) : await sb.auth.signUp({ email, password });
+        if (r.error) throw r.error;
+        if (!r.data.session) { err.classList.add('ok'); err.textContent = 'Fast geschafft: Bestätige deine E-Mail über den Link im Postfach und melde dich dann an.'; $('lgBtn').disabled = false; return; }
+        user = r.data.session.user;
+        try { localStorage.removeItem(SKIP); } catch (e) { }
+        el.remove();
+        if (resolved) window.SCOnLogin?.(); else resolveReady(user);
+      } catch (x) {
+        const m = String(x?.message || x);
+        err.textContent = /invalid login/i.test(m) ? 'E-Mail oder Passwort stimmt nicht.' : /already registered|already exists/i.test(m) ? 'Für diese E-Mail gibt es schon ein Konto – bitte anmelden.' : /network|fetch/i.test(m) ? 'Keine Internetverbindung.' : 'Das hat nicht geklappt: ' + m;
+        $('lgBtn').disabled = false;
+      }
+    };
+  }
+
+  async function start() {
+    try { const { data } = await sb.auth.getSession(); user = data.session?.user || null; } catch (e) { user = null; }
+    let skip = false; try { skip = !!localStorage.getItem(SKIP); } catch (e) { }
+    if (user || skip) resolveReady(user); else showLogin();
+  }
+  sb.auth.onAuthStateChange((_ev, session) => { user = session?.user || null; });
+
+  // Vorlesen mit der Android-Sprachausgabe
+  const TTSP = Plugins.TextToSpeech;
+  async function speak(text, langCode, rate) {
+    if (!TTSP) return;
+    try { await TTSP.stop(); } catch (e) { }
+    await TTSP.speak({ text, lang: langCode, rate: rate || 1, pitch: 1, volume: 1, category: 'ambient' });
+  }
+
+  // Zurück-Taste
+  Plugins.App?.addListener?.('backButton', () => {
+    if (document.getElementById('login')) { Plugins.App.minimizeApp?.(); return; }
+    if (window.SCBack && window.SCBack()) return;
+    Plugins.App.minimizeApp?.();
+  });
+
+  window.SCNative = {
+    ready: () => readyP,
+    email: () => user?.email || '',
+    async load() {
+      const { data, error } = await sb.from(TABLE).select('profile,p_en,p_nl').eq('user_id', user.id).maybeSingle();
+      if (error) throw error; return data;
+    },
+    async save(col, val) {
+      if (!user) throw new Error('nicht angemeldet');
+      const { error } = await sb.from(TABLE).upsert({ user_id: user.id, [col]: val, updated_at: new Date().toISOString() }, { onConflict: 'user_id' });
+      if (error) throw error;
+    },
+    speak, stop: () => TTSP?.stop?.().catch(() => { }),
+    showLogin,
+    async logout() { try { await sb.auth.signOut(); } catch (e) { } try { localStorage.removeItem(SKIP); } catch (e) { } },
+  };
+  start();
+})();
