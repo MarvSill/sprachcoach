@@ -91,6 +91,32 @@
     await TTSP.speak({ text, lang: langCode, rate: rate || 1, pitch: 1, volume: 1, category: 'ambient', queueStrategy: 0 });
   }
 
+  // Zuhören mit der Spracherkennung des Handys (für das Aussprache-Training).
+  // Liefert bis zu 5 Vorschläge, was gesagt wurde. Fragt beim ersten Mal nach der Mikrofon-Erlaubnis.
+  const SRP = Plugins.SpeechRecognition;
+  async function hear(langCode, onListening) {
+    if (!SRP) throw { code: 'unavailable' };
+    const av = await SRP.available().catch(() => ({ available: false }));
+    if (!av || !av.available) throw { code: 'unavailable' };
+    let p = await SRP.checkPermissions().catch(() => ({}));
+    if (p.speechRecognition !== 'granted') p = await SRP.requestPermissions().catch(() => ({}));
+    if (p.speechRecognition !== 'granted') throw { code: 'not_granted' };
+    if (onListening) onListening();
+    try {
+      const r = await SRP.start({ language: langCode, maxResults: 5, partialResults: false, popup: false });
+      return ((r && r.matches) || []).map(String).filter(t => t.trim());
+    } catch (e) {
+      const m = String((e && (e.message || e.code)) || e || '');
+      if (/no match|no speech|client side/i.test(m)) return [];
+      if (/permission/i.test(m)) throw { code: 'not_granted' };
+      if (/network|server/i.test(m)) throw { code: 'net' };
+      if (/busy/i.test(m)) throw { code: 'busy' };
+      throw { code: 'error' };
+    }
+  }
+  // stop() des Plugins liefert nie eine Antwort – deshalb nicht darauf warten
+  function stopHear() { try { const r = SRP && SRP.stop(); if (r && r.catch) r.catch(() => { }); } catch (e) { } }
+
   // Zurück-Taste
   Plugins.App?.addListener?.('backButton', () => {
     if (document.getElementById('login')) { Plugins.App.minimizeApp?.(); return; }
@@ -101,6 +127,9 @@
   window.SCNative = {
     ready: () => readyP,
     canLogin: cloudOn,
+    canHear: !!SRP,
+    hear,
+    stopHear,
     email: () => user?.email || '',
     async load() {
       const { data, error } = await sb.from(TABLE).select('profile,p_en,p_nl').eq('user_id', user.id).maybeSingle();

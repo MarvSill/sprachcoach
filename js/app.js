@@ -60,8 +60,8 @@ const STAGE_SCORE = [0, 0.2, 0.5, 0.8, 1];
 
 // ---------- Zustand & Speicherung ----------
 const LKEY = 'sprachcoach.v1';
-const freshL = () => ({ onb: false, place: null, items: {}, mis: [], exams: [], done: {}, dlg: {}, nd: { d: '', n: 0 }, qs: {}, upd: 0 });
-const fresh = () => ({ settings: { lang: null, theme: 'system', goal: 60, newPerDay: 8, examDate: '', autoAudio: true, rate: 1 }, g: { xp: 0, days: {}, streak: 0, best: 0, last: '', freeze: 1, ach: {}, blitz: 0, fixed: 0 }, L: { en: freshL(), nl: freshL() }, upd: 0 });
+const freshL = () => ({ onb: false, place: null, items: {}, mis: [], exams: [], done: {}, dlg: {}, nd: { d: '', n: 0 }, qs: {}, pr: {}, upd: 0 });
+const fresh = () => ({ settings: { lang: null, theme: 'system', goal: 60, newPerDay: 8, examDate: '', autoAudio: true, rate: 1, pron: true }, g: { xp: 0, days: {}, streak: 0, best: 0, last: '', freeze: 1, ach: {}, blitz: 0, fixed: 0 }, L: { en: freshL(), nl: freshL() }, upd: 0 });
 let S = fresh();
 try { const raw = localStorage.getItem(LKEY); if (raw) S = merge(fresh(), JSON.parse(raw)); } catch (e) { }
 function merge(base, d) { if (!d || typeof d !== 'object') return base; for (const k of Object.keys(d)) { if (base[k] && typeof base[k] === 'object' && !Array.isArray(base[k]) && d[k] && typeof d[k] === 'object' && !Array.isArray(d[k])) base[k] = merge(base[k], d[k]); else base[k] = d[k]; } return base; }
@@ -224,7 +224,7 @@ function gradeCard(c, g, qtype) {
   if (qtype) { const k = skillOf(qtype); const q = LS().qs[k] ||= [0, 0]; q[g > 1 ? 0 : 1]++; }
 }
 function skillOf(t) { return { mc_t: 'erkennen', mc_d: 'erkennen', tf: 'erkennen', cloze: 'erkennen', match: 'erkennen', flash: 'erinnern', type: 'schreiben', build: 'schreiben', anagram: 'schreiben', listen: 'hoeren', dict: 'hoeren', speak: 'sprechen', gram: 'grammatik', read: 'lesen' }[t] || 'erkennen'; }
-const SKILL_NAME = { erkennen: 'Wörter erkennen', erinnern: 'Karteikarten', schreiben: 'Schreiben', hoeren: 'Hören', sprechen: 'Sprechen', grammatik: 'Grammatik', lesen: 'Lesen' };
+const SKILL_NAME = { erkennen: 'Wörter erkennen', erinnern: 'Karteikarten', schreiben: 'Schreiben', hoeren: 'Hören', sprechen: 'Sprechen', aussprache: 'Aussprache', grammatik: 'Grammatik', lesen: 'Lesen' };
 const newToday = () => LS().nd.d === dkey() ? LS().nd.n : 0;
 const modScore = M => M.cards.reduce((a, c) => a + STAGE_SCORE[stage(c)], 0) / M.cards.length;
 function readiness(cards = cat().cards) { if (!cards.length) return 0; return cards.reduce((a, c) => a + STAGE_SCORE[stage(c)] * (seen(c) ? (recall(c) >= 0.8 ? 1 : 0.85) : 0), 0) / cards.length; }
@@ -305,6 +305,7 @@ function stopSpeak() {
 }
 async function speak(text, opt = {}) {
   text = speakText(text); if (!text) return;
+  if (HEAR) stopHear(true);
   const id = ++speakSeq;
   const rate = opt.slow ? 0.75 : S.settings.rate;
   const L = LANGS[opt.lang || lang()];
@@ -337,6 +338,184 @@ async function speak(text, opt = {}) {
   });
 }
 const audioOK = () => !!TTS || !!window.SCNative || ('speechSynthesis' in window);
+
+// ---------- Zuhören (Spracherkennung) ----------
+// Android-App: Spracherkennung des Handys (bis zu 5 Vorschläge, in der Lernsprache).
+// Claude: Diktat-Funktion. Sonst: Spracherkennung des Browsers (z. B. Chrome).
+const WebSR = window.SpeechRecognition || window.webkitSpeechRecognition;
+const hearKind = () => window.SCNative?.canHear ? 'native' : DICT ? 'claude' : WebSR ? 'web' : '';
+const hearOK = () => !!hearKind();
+const hearBeta = () => hearKind() !== 'native'; // ausserhalb der App ist die Erkennung ungenauer
+let HEAR = null;
+function stopHear(abort) {
+  const h = HEAR; if (!h) return; HEAR = null;
+  if (abort) h.aborted = true;
+  try { h.stop(); } catch (e) { }
+  if (abort) h.fin?.({ err: 'aborted' });
+}
+let dictBound = false;
+function bindDict() { // Diktat-Ereignisse nur einmal anmelden und an die laufende Aufnahme weiterreichen
+  if (dictBound || !DICT) return; dictBound = true;
+  DICT.onPartial?.(({ text }) => HEAR?.partial?.(text));
+  DICT.onFinal?.(({ text }) => HEAR?.final?.(text));
+  DICT.onState?.(({ state }) => HEAR?.state?.(state));
+}
+const HEAR_ERR = {
+  not_granted: 'Mikrofon nicht erlaubt. Erlaube es in den Einstellungen deines Geräts (bei der App bzw. beim Browser).',
+  none: 'Ich habe nichts verstanden. Tippe nochmal aufs Mikrofon und sprich deutlich.',
+  unavailable: 'Auf diesem Gerät ist keine Spracherkennung verfügbar.',
+  net: 'Die Spracherkennung braucht gerade Internet. Bitte Verbindung prüfen.',
+  busy: 'Die Spracherkennung ist noch beschäftigt. Kurz warten und nochmal tippen.',
+  error: 'Das hat nicht geklappt. Bitte nochmal versuchen.',
+};
+// Direkt aus dem Klick aufrufen (Diktat und Browser verlangen das). Ergebnis: { alts: [...] } oder { err }
+function hear({ onListening, onPartial } = {}) {
+  stopSpeak(); stopHear(true);
+  const L = LANGS[lang()], kind = hearKind();
+  return new Promise(resolve => {
+    const h = { stop: () => { } };
+    let done = false, guard = 0;
+    h.fin = r => { if (done) return; done = true; clearTimeout(guard); if (HEAR === h) HEAR = null; resolve(h.aborted ? { err: 'aborted' } : r); };
+    HEAR = h;
+    // Sicherheitsnetz: nach 12 s Aufnahme beenden
+    guard = setTimeout(() => { try { h.stop(); } catch (e) { } setTimeout(() => h.fin({ err: 'none' }), 2500); }, 12000);
+    if (kind === 'native') {
+      h.stop = () => window.SCNative.stopHear();
+      window.SCNative.hear(L.sr, () => { if (!done) onListening?.(); })
+        .then(alts => h.fin(alts.length ? { alts } : { err: 'none' }), e => h.fin({ err: HEAR_ERR[e?.code] ? e.code : 'error' }));
+    } else if (kind === 'claude') {
+      bindDict(); let txt = '', quiet = 0;
+      h.partial = t => onPartial?.(t);
+      // nach einer kurzen Pause automatisch beenden
+      h.final = t => { txt += ' ' + t; clearTimeout(quiet); quiet = setTimeout(() => { try { DICT.stop().catch(() => { }); } catch (e) { } }, 1200); };
+      h.state = s => { if (s === 'listening') onListening?.(); if (s === 'idle') h.fin(txt.trim() ? { alts: [txt.trim()] } : { err: 'none' }); };
+      h.stop = () => { try { DICT.stop().catch(() => { }); } catch (e) { } };
+      try { DICT.start().catch(e => h.fin({ err: e?.code === 'not_granted' ? 'not_granted' : 'error' })); } catch (e) { h.fin({ err: 'error' }); }
+    } else if (kind === 'web') {
+      let alts = [], err = '';
+      try {
+        const r = new WebSR(); r.lang = L.sr; r.interimResults = true; r.maxAlternatives = 5; r.continuous = false;
+        r.onstart = () => onListening?.();
+        r.onresult = e => {
+          const rs = [...e.results];
+          if (!rs.every(x => x.isFinal)) { onPartial?.(rs.map(x => x[0].transcript).join(' ')); return; }
+          alts = rs.length === 1 ? [...rs[0]].map(a => a.transcript) : [rs.map(x => x[0].transcript).join(' ')];
+        };
+        r.onerror = e => { err = /not-allowed|service-not-allowed/.test(e.error) ? 'not_granted' : e.error === 'network' ? 'net' : e.error === 'no-speech' ? 'none' : 'error'; };
+        r.onend = () => h.fin(alts.length ? { alts } : { err: err || 'none' });
+        h.stop = () => r.stop();
+        r.start();
+      } catch (e) { h.fin({ err: 'error' }); }
+    } else h.fin({ err: 'unavailable' });
+  });
+}
+
+// ---------- Aussprache auswerten ----------
+// Vergleicht Wort für Wort, was die Spracherkennung verstanden hat, mit dem Zieltext.
+// Zahlen, Kurzformen und gleich klingende Wörter werden vorher angeglichen.
+const NUMW = {
+  en: (() => { const o = 'zero one two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen sixteen seventeen eighteen nineteen'.split(' '), t = ',,twenty,thirty,forty,fifty,sixty,seventy,eighty,ninety'.split(','); return n => n === 100 ? 'one hundred' : n < 20 ? o[n] : t[Math.floor(n / 10)] + (n % 10 ? ' ' + o[n % 10] : ''); })(),
+  nl: (() => { const o = 'nul een twee drie vier vijf zes zeven acht negen tien elf twaalf dertien veertien vijftien zestien zeventien achttien negentien'.split(' '), t = ',,twintig,dertig,veertig,vijftig,zestig,zeventig,tachtig,negentig'.split(','); return n => n === 100 ? 'honderd' : n < 20 ? o[n] : (n % 10 ? o[n % 10] + 'en' : '') + t[Math.floor(n / 10)]; })(),
+};
+const CONTR = {
+  en: { "i'm": 'i am', "you're": 'you are', "we're": 'we are', "they're": 'they are', "he's": 'he is', "she's": 'she is', "it's": 'it is', "that's": 'that is', "what's": 'what is', "where's": 'where is', "there's": 'there is', "who's": 'who is', "how's": 'how is', "here's": 'here is', "don't": 'do not', "doesn't": 'does not', "didn't": 'did not', "isn't": 'is not', "aren't": 'are not', "wasn't": 'was not', "weren't": 'were not', "can't": 'can not', cannot: 'can not', "won't": 'will not', "i'll": 'i will', "you'll": 'you will', "we'll": 'we will', "they'll": 'they will', "he'll": 'he will', "she'll": 'she will', "it'll": 'it will', "i'd": 'i would', "you'd": 'you would', "we'd": 'we would', "i've": 'i have', "you've": 'you have', "we've": 'we have', "they've": 'they have', "let's": 'let us', "couldn't": 'could not', "shouldn't": 'should not', "wouldn't": 'would not', "haven't": 'have not', "hasn't": 'has not', ok: 'okay' },
+  nl: { "z'n": 'zijn', "m'n": 'mijn', "'t": 'het', "'k": 'ik', ok: 'oke', okay: 'oke' },
+};
+// Gleich klingende englische Wörter (Spracherkennung schreibt oft das andere)
+const HOMO_EN = (() => {
+  const m = {};
+  ['to too two', 'there their', 'here hear', 'right write', 'by buy bye', 'for four', 'no know', 'new knew', 'one won', 'see sea', 'son sun', 'week weak', 'eight ate', 'our hour', 'meet meat', 'pair pear', 'where wear', 'which witch', 'would wood', 'i eye', 'be bee', 'blue blew', 'dear deer', 'mail male', 'piece peace', 'plane plain', 'wait weight', 'whole hole', 'not knot', 'night knight', 'way weigh', 'break brake', 'board bored', 'fair fare', 'heard herd', 'made maid', 'passed past', 'rain reign', 'roll role', 'through threw', 'waste waist', 'road rode', 'sale sail', 'tale tail', 'flower flour', 'cent sent scent', 'mister mr', 'missus mrs', 'colour color', 'favourite favorite', 'centre center', 'theatre theater', 'grey gray', 'mum mom']
+    .forEach(g => { const w = g.split(' '); w.forEach(x => m[x] = w[0]); });
+  return m;
+})();
+function pronWords(s, lg) {
+  s = speakText(s).toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '').replace(/[’`´‘]/g, "'");
+  s = s.replace(/\d+/g, d => +d <= 100 ? ' ' + NUMW[lg](+d) + ' ' : ' ' + d + ' ');
+  s = s.replace(/[-–—/]/g, ' ');
+  return s.replace(/[^a-z0-9' ]/g, ' ').split(/\s+/).filter(Boolean)
+    .flatMap(x => { const e = CONTR[lg][x] || CONTR[lg][x.replace(/^'+|'+$/g, '')]; return e ? e.split(' ') : [x.replace(/'/g, '')]; }).filter(Boolean);
+}
+// Schreibweisen, die gleich klingen, angleichen
+const canonW = (w, lg) => lg === 'en' ? (HOMO_EN[w] || w) : w.replace(/ij/g, 'ei').replace(/ou/g, 'au').replace(/dt$/, 't').replace(/(.)d$/, '$1t');
+function wSim(a, b, lg) {
+  if (a === b) return 1;
+  const A = canonW(a, lg), B = canonW(b, lg); if (A === B) return 1;
+  const m = Math.max(A.length, B.length); if (m < 3) return 0;
+  return 1 - lev(A, B) / m >= 0.6 ? 0.5 : 0;
+}
+function alignWords(T, H, lg) {
+  // getrennt erkannte Teile wieder zusammensetzen („goede morgen“ → „goedemorgen“)
+  const tset = new Set(T.map(w => canonW(w, lg))); const H2 = [];
+  for (let j = 0; j < H.length; j++) { if (j + 1 < H.length && tset.has(canonW(H[j] + H[j + 1], lg)) && !tset.has(canonW(H[j], lg))) { H2.push(H[j] + H[j + 1]); j++; } else H2.push(H[j]); }
+  H = H2;
+  const n = T.length, m = H.length;
+  if (n && T.map(w => canonW(w, lg)).join('') === H.map(w => canonW(w, lg)).join('')) return { score: 1, st: T.map(() => 'ok'), hw: T.slice() };
+  const D = Array.from({ length: n + 1 }, () => new Array(m + 1).fill(0));
+  for (let i = 1; i <= n; i++) for (let j = 1; j <= m; j++) D[i][j] = Math.max(D[i - 1][j], D[i][j - 1], D[i - 1][j - 1] + wSim(T[i - 1], H[j - 1], lg));
+  const st = new Array(n).fill('miss'), hw = new Array(n).fill('');
+  let i = n, j = m;
+  while (i > 0 && j > 0) {
+    const s = wSim(T[i - 1], H[j - 1], lg);
+    if (s > 0 && D[i][j] === D[i - 1][j - 1] + s) { st[i - 1] = s === 1 ? 'ok' : 'near'; hw[i - 1] = H[j - 1]; i--; j--; }
+    else if (D[i][j] === D[i - 1][j]) i--; else j--;
+  }
+  return { score: n ? D[n][m] / n : 0, st, hw };
+}
+// Ergebnis pro angezeigtem Wort (tok) und bester Vorschlag der Spracherkennung
+function evalPron(text, alts, lg) {
+  const toks = speakText(text).split(/\s+/).filter(Boolean);
+  const map = [], T = [];
+  toks.forEach((t, k) => pronWords(t, lg).forEach(w => { T.push(w); map.push(k); }));
+  let best = null;
+  for (const a of alts) { const r = alignWords(T, pronWords(a, lg), lg); if (!best || r.score > best.score) best = { ...r, alt: a }; }
+  if (!best) best = { score: 0, st: T.map(() => 'miss'), hw: T.map(() => ''), alt: '' };
+  const tok = toks.map(() => ''), heard = toks.map(() => []);
+  map.forEach((k, i) => {
+    const s = best.st[i];
+    tok[k] = s === 'miss' || tok[k] === 'miss' ? 'miss' : s === 'near' || tok[k] === 'near' ? 'near' : 'ok';
+    if (s !== 'ok' && best.hw[i]) heard[k].push(best.hw[i]);
+  });
+  return { toks, tok, heard: heard.map(h => h.join(' ')), score: best.score, alt: best.alt };
+}
+// Aussprachetipps für Deutschsprachige – nach Buchstabenmustern im Wort
+const PRON_TIPS = {
+  en: [
+    ['th', /th/, '„th“: Zungenspitze leicht zwischen die Zähne legen und Luft ausströmen lassen – nicht „s“, „d“ oder „f“ sagen.'],
+    ['w', /^w(?!r|ho)/, '„w“ mit runden Lippen sprechen, wie ein kurzes „u“ – nicht wie das deutsche „w“ (sonst klingt „west“ wie „vest“).'],
+    ['v', /v/, 'Englisches „v“ klingt wie das deutsche „w“ (obere Zähne auf der Unterlippe) – nicht wie „f“.'],
+    ['kn', /^kn/, 'Bei „kn“ am Wortanfang ist das „k“ stumm: „know“ klingt wie „no“.'],
+    ['wr', /^wr/, 'Bei „wr“ ist das „w“ stumm: „write“ klingt wie „right“.'],
+    ['igh', /(?<![ea])igh/, '„igh“ spricht man wie „ai“, das „gh“ ist stumm: „night“ ≈ „nait“.'],
+    ['mb', /mb$/, 'Bei „mb“ am Wortende ist das „b“ stumm.'],
+    ['sp', /^s[pt]/, '„sp“ und „st“ als „s-p“ und „s-t“ sprechen – nicht „schp“ oder „scht“.'],
+    ['s', /^s(?!ure|ugar)[aeiouy]/, '„s“ am Wortanfang scharf und stimmlos wie in „Fluss“ – nicht weich wie im deutschen „Sonne“.'],
+    ['end', /^(?!.*(?:sh|ch|ss|[kpfx]|ce|gh)ed$)[a-z]*[a-z]{2}(?<!n)[bdg]$/, 'Am Wortende „b“, „d“, „g“ weich lassen – im Deutschen werden sie hart. „bed“ soll nicht wie „bet“ klingen.'],
+  ],
+  nl: [
+    ['sch', /^sch/, '„sch“ spricht man „s“ + „ch“ (wie in „Bach“), nicht wie das deutsche „sch“: „school“ ≈ „s-chool“.'],
+    ['g', /(?<!n)g|(?<!s)ch/, '„g“ und „ch“ sind ein rauer Reibelaut hinten im Rachen, wie „ch“ in „Bach“ – kein deutsches „g“ wie in „gut“.'],
+    ['ui', /ui/, '„ui“ gibt es im Deutschen nicht: ungefähr wie „öi“ mit runden Lippen. Hör dir das Vorbild genau an.'],
+    ['ij', /ij|(?<!o)ei/, '„ij“ und „ei“ klingen gleich: ungefähr wie „äi“ – heller und offener als das deutsche „ei“.'],
+    ['oe', /oe/, '„oe“ spricht man wie das deutsche „u“: „goed“ ≈ „chut“.'],
+    ['uu', /uu/, '„uu“ klingt wie ein langes deutsches „ü“.'],
+    ['eu', /(?<![ie])eu(?!m$)/, '„eu“ klingt wie ein langes deutsches „ö“: „deur“ ≈ „döör“.'],
+    ['ou', /ou|au(?![tr])/, '„ou“ und „au“ klingen gleich – ähnlich wie das deutsche „au“, mit etwas runderem Mund.'],
+    ['w', /(^|[^uo])w/, 'Niederländisches „w“ ist weicher als das deutsche: Die Unterlippe berührt die oberen Zähne nur ganz leicht.'],
+    ['v', /^v/, '„v“ am Wortanfang klingt fast wie ein weiches „f“.'],
+    ['en', /[a-z][^aeiou]en$/, 'Bei „-en“ am Wortende wird das „n“ im Alltag oft kaum gesprochen: „lopen“ ≈ „lope“.'],
+  ],
+};
+function pronTips(words, lg, max = 2) {
+  const out = [], seenK = new Set();
+  for (const w0 of words) {
+    const w = w0.toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '').replace(/[^a-z]/g, '');
+    const hit = PRON_TIPS[lg].find(([k, re]) => re.test(w) && !seenK.has(k));
+    if (hit) { seenK.add(hit[0]); out.push({ w: w0, t: hit[2] }); }
+    if (out.length >= max) break;
+  }
+  return out;
+}
+const PRON_NOTE = 'Hinweis: Die App prüft mit der Spracherkennung deines Geräts, ob du verstanden wirst. Das ist eine gute Annäherung, aber keine Laut-für-Laut-Analyse wie bei einer Lehrperson.';
 async function aiAsk(input, el, opts = {}) {
   if (!AI) { el.textContent = 'Der KI-Coach ist hier nicht verfügbar.'; return null; }
   el.textContent = 'Denke nach …';
@@ -414,7 +593,7 @@ function qFor(c, mode = 'adaptive') {
   switch (mode) {
     case 'type': pool = ['type']; break;
     case 'listen': pool = au ? ['listen', 'dict'] : ['mc_d']; break;
-    case 'speak': pool = DICT ? ['speak'] : ['type']; break;
+    case 'speak': pool = hearOK() ? ['speak'] : ['type']; break;
     case 'flash': pool = ['flash']; break;
     case 'build': pool = ['build']; break;
     case 'mix': pool = ['mc_t', 'mc_d', 'tf', 'type', 'cloze', 'build', ...(au ? ['listen', 'dict'] : [])]; break;
@@ -470,6 +649,10 @@ function startDaily() {
     if (!pool.length) { toast('Alles erledigt! Morgen geht es weiter.'); return; }
     queue = shuffle(pool).map(c => qFor(c, 'mix'));
     toast('Alles Fällige erledigt – hier eine Extra-Runde.');
+  }
+  if (hearOK() && S.settings.pron && queue.length >= 5) {
+    const idx = queue.map((q, i) => i).filter(i => queue[i].c && queue[i].c.k === 'v' && queue[i].type !== 'intro' && pronQ(queue[i].c));
+    if (idx.length) { const i = idx[Math.min(idx.length - 1, Math.floor(idx.length / 2))]; queue.splice(i + 1, 0, { ...pronQ(queue[i].c, false), tries: 0, best: 0 }); }
   }
   startSession({ title: 'Tagestraining', queue, kind: 'daily' });
 }
@@ -649,7 +832,7 @@ function next() {
   if (P.cfg.gen && P.i >= P.q.length) { const nq = P.cfg.gen(); if (nq) P.q.push(nq); }
   while (P.i < P.q.length && P.q[P.i].c && P.known.has(P.q[P.i].c.id) && P.q[P.i].type !== 'intro') P.i++;
   if (P.i >= P.q.length) return finish();
-  stopSpeak();
+  stopSpeak(); stopHear(true);
   P.cur = P.q[P.i]; P.qT = Date.now(); P.done = false; P.hint = false;
   const total = P.cfg.total || (P.cfg.gen ? 0 : P.q.length);
   $('#plProg').style.width = (P.cfg.time ? (1 - (P.end - Date.now()) / (P.cfg.time * 1000)) * 100 : pct(P.i, total)) + '%';
@@ -662,7 +845,7 @@ function submit(ok, grade, user = '', extra = {}) {
   if (P.done) return; P.done = true;
   const q = P.cur, dt = (Date.now() - P.qT) / 1000;
   const d = day(); d.sec += Math.min(dt, 60); d[ok ? 'ok' : 'bad']++;
-  if (q.c && !P.cfg.noGrade) {
+  if (q.c && !P.cfg.noGrade && q.type !== 'pron') {
     let g = grade;
     if (g == null) g = !ok ? 1 : isProd(q.type) ? (dt < 6 && !P.hint ? 4 : 3) : (stage(q.c) >= 2 ? 2 : 3);
     gradeCard(q.c, g, q.type);
@@ -671,14 +854,14 @@ function submit(ok, grade, user = '', extra = {}) {
   if (ok) { P.combo++; P.maxCombo = Math.max(P.maxCombo, P.combo); const x = P.cfg.kind === 'blitz' ? 2 : (isProd(q.type) ? 15 : 10) + (P.combo % 5 === 0 ? 5 : 0); P.xp += x; if (!P.cfg.noXP) addXP(x); P.score++; }
   else P.combo = 0;
   P.res.push({ q, ok, user, extra });
-  if (!ok && q.c && !P.cfg.exam && !P.cfg.noReinsert && (P.reins[q.c.id] || 0) < 2 && q.type !== 'intro') {
+  if (!ok && q.c && !P.cfg.exam && !P.cfg.noReinsert && (P.reins[q.c.id] || 0) < 2 && q.type !== 'intro' && q.type !== 'pron') {
     P.reins[q.c.id] = (P.reins[q.c.id] || 0) + 1;
     P.q.splice(Math.min(P.q.length, P.i + 3), 0, P.reins[q.c.id] > 1 ? easierQ(q.c) : qFor(q.c, 'adaptive'));
   }
   save('p', lang());
   if (P.cfg.kind === 'blitz') { flashColor(ok); P.i++; setTimeout(next, 120); return; }
   if (P.cfg.exam) { P.i++; setTimeout(next, 350); return; }
-  if (q.type === 'flash') { P.i++; next(); return; }
+  if (q.type === 'flash' || q.type === 'pron') { P.i++; next(); return; }
   showFeedback(q, ok, extra);
 }
 function flashColor(ok) { const f = $('#bflash'); f.style.background = ok ? 'var(--ok)' : 'var(--bad)'; f.style.opacity = '.18'; setTimeout(() => f.style.opacity = '0', 150); }
@@ -692,8 +875,8 @@ function showFeedback(q, ok, extra) {
     body = `<h3>${ic(ok ? 'check' : 'x')} ${ok ? pick(PRAISE) : 'Nicht ganz'}</h3>${ok ? '' : `<div class="sol">${esc(Q[1][Q[2]])}</div>`}`;
   } else if (c) {
     const sol = c.k === 'g' ? c.q.replace('___', c.t) : c.t;
-    const title = ok ? (extra.r === 'typo' ? 'Fast perfekt – kleiner Tippfehler' : extra.r === 'article' ? 'Richtig – aber achte auf den Artikel' : pick(PRAISE)) : 'Nicht ganz';
-    const showSol = !ok || extra.r === 'typo' || extra.r === 'article';
+    const title = ok ? (extra.r === 'say' ? 'Richtig – fast genau verstanden' : extra.r === 'typo' ? 'Fast perfekt – kleiner Tippfehler' : extra.r === 'article' ? 'Richtig – aber achte auf den Artikel' : pick(PRAISE)) : 'Nicht ganz';
+    const showSol = !ok || extra.r === 'typo' || extra.r === 'article' || extra.r === 'say';
     body = `<h3>${ic(ok ? 'check' : 'x')} ${esc(title)}</h3>`;
     if (showSol) body += `<div class="sol">${esc(sol)}</div>`;
     if (c.k === 'v') {
@@ -822,8 +1005,8 @@ function render(q) {
       break;
     }
     case 'speak': {
-      body.innerHTML = `${label('mic', 'Sag es auf ' + L + (lang() === 'nl' ? ' (Beta)' : ''))}<div class="prompt">${esc(c.de)}</div>
-        <div style="text-align:center;margin:26px 0"><button class="btn" id="micBtn" style="width:96px;height:96px;border-radius:50%">${ic('mic')}</button><p class="small mute" id="micTxt" style="margin-top:12px">Tippen und sprechen</p></div>`;
+      body.innerHTML = `${label('mic', 'Sag es auf ' + L + (hearBeta() ? ' (Beta)' : ''))}<div class="prompt">${esc(c.de)}</div>
+        <div style="text-align:center;margin:10px 0"><button class="micbig" id="micBtn" aria-label="Sprechen">${ic('mic')}</button><p class="small mute" id="micTxt" style="margin-top:4px">Tippen und sprechen</p></div>`;
       foot.innerHTML = `<div class="row"><button class="btn line" data-act="skip" style="flex:1">Gerade nicht</button><button class="btn ghost" data-act="giveup" style="flex:1">Lösung zeigen</button></div>`;
       $('#micBtn').onclick = () => startMic(c);
       break;
@@ -850,6 +1033,7 @@ function render(q) {
     }
     case 'match': renderMatch(q); break;
     case 'anagram': renderAnagram(q); break;
+    case 'pron': renderPron(q); break;
   }
 }
 function drawLine() {
@@ -872,26 +1056,94 @@ function checkType() {
   if (!P.cfg.exam || P.cfg.kind === 'placement') inp.classList.add(ok ? 'ok' : 'bad'); inp.readOnly = true;
   submit(ok, r.r === 'typo' || r.r === 'article' ? 2 : null, v, { r: r.r === 'ok' ? '' : r.r, user: v });
 }
+function micListen(cur, onResult) {
+  const btn = $('#micBtn'), txt = $('#micTxt');
+  if (HEAR) { stopHear(); txt.textContent = 'Einen Moment …'; return; } // zweites Tippen = fertig gesprochen
+  btn.classList.add('rec'); txt.textContent = 'Einen Moment …';
+  hear({
+    onListening: () => { if (P.cur === cur) txt.textContent = 'Ich höre zu – sprich jetzt. (Nochmal tippen = fertig)'; },
+    onPartial: t => { if (P.cur === cur) txt.textContent = '„' + t + '“'; },
+  }).then(r => {
+    if (P.cur !== cur || P.ended || !$('#micBtn')) return;
+    $('#micBtn').classList.remove('rec');
+    if (r.err === 'aborted') { $('#micTxt').textContent = 'Tippe aufs Mikrofon und sprich.'; return; }
+    if (r.err) { $('#micTxt').textContent = HEAR_ERR[r.err] || HEAR_ERR.error; return; }
+    onResult(r.alts);
+  });
+}
 function startMic(c) {
-  if (!DICT) return;
-  const txt = $('#micTxt'); let heard = '';
-  try {
-    DICT.onPartial?.(({ text }) => { txt.textContent = '„' + text + '“'; });
-    DICT.onFinal?.(({ text }) => { heard += ' ' + text; });
-    DICT.onState?.(({ state }) => {
-      if (state === 'listening') { txt.textContent = 'Ich höre zu …'; $('#micBtn').style.background = 'var(--bad)'; }
-      if (state === 'idle') {
-        $('#micBtn') && ($('#micBtn').style.background = '');
-        if (P.done || P.cur.c !== c) return;
-        const h = heard.trim(); if (!h) { txt.textContent = 'Nichts verstanden – nochmal?'; return; }
-        const best = Math.max(...c.ans.map(a => { const x = core(a, lang()), y = core(h, lang()); return 1 - lev(x, y) / Math.max(x.length, y.length, 1); }));
-        const ok = best >= 0.75; txt.textContent = 'Verstanden: „' + h + '“';
-        submit(ok, ok ? (best > 0.95 ? 3 : 2) : 1, h, { user: h, r: ok && best <= 0.95 ? 'typo' : '' });
-      }
-    });
-    DICT.start().catch(e => { txt.textContent = e?.code === 'not_granted' ? 'Mikrofon nicht erlaubt – nutze „Gerade nicht“.' : 'Spracheingabe nicht verfügbar.'; });
-    setTimeout(() => { try { DICT.stop(); } catch (e) { } }, 6000);
-  } catch (e) { txt.textContent = 'Spracheingabe nicht verfügbar.'; }
+  const cur = P.cur;
+  if (P.done) return;
+  micListen(cur, alts => {
+    if (P.done) return;
+    const lg = lang(); let best = 0, said = alts[0];
+    for (const h of alts) for (const a of c.ans) {
+      const x = core(a, lg), y = core(h, lg); const s = 1 - lev(x, y) / Math.max(x.length, y.length, 1);
+      if (s > best) { best = s; said = h; }
+      const e = evalPron(a, [h], lg); if (e.score > best) { best = e.score; said = h; }
+    }
+    const ok = best >= 0.75; $('#micTxt').textContent = 'Verstanden: „' + said + '“';
+    submit(ok, ok ? (best > 0.95 ? 3 : 2) : 1, said, { user: said, r: ok && best <= 0.95 ? 'say' : '' });
+  });
+}
+
+// ---------- Aussprache-Trainer ----------
+function pronQ(c, preferEx) {
+  if (!c || c.k !== 'v') return null;
+  const exOk = c.ex && c.ex.split(/\s+/).length <= 9;
+  const tOk = !/…/.test(c.t) && !!speakText(c.t);
+  const useEx = exOk && (!tOk || preferEx);
+  if (!useEx && !tOk) return null;
+  return { type: 'pron', c, text: useEx ? speakText(c.ex) : speakText(c.t), de: useEx ? c.exDe : c.de, key: c.id + (useEx ? ':x' : '') };
+}
+function startPron({ scope = 'all', filter = 'all', n = 8, items, title = 'Aussprache-Trainer' } = {}) {
+  if (!hearOK()) { toast('Spracherkennung ist hier nicht verfügbar.'); return; }
+  let queue = items;
+  if (!queue) {
+    let pool = filterCards(scope, filter).filter(c => c.k === 'v');
+    const s = pool.filter(seen); pool = s.length >= 4 ? s : pool.slice(0, 24); // Gelerntes zuerst
+    const pr = LS().pr || {};
+    pool = pool.map(c => ({ c, p: Math.random() * 0.5 + (pr[c.id] ? 1 - (pr[c.id].best || 0) / 100 : 0.6) })).sort((a, b) => b.p - a.p).map(x => x.c);
+    queue = [];
+    for (const c of pool) { if (queue.length >= n) break; const q = pronQ(c, Math.random() < (c.words >= 3 ? 0.2 : 0.4)); if (q) queue.push(q); }
+  }
+  if (!queue.length) { toast('Keine passenden Inhalte für diese Auswahl.'); return; }
+  startSession({ title, queue: queue.map(q => ({ ...q, tries: 0, best: 0 })), kind: 'pron', noGrade: true });
+}
+function renderPron(q) {
+  const sayB = (slow) => `<button class="say" data-act="say" ${slow ? 'data-slow="1"' : ''} data-text="${esc(q.text)}">${ic(slow ? 'turtle' : 'speaker')} ${slow ? 'Langsam' : 'Vorbild anhören'}</button>`;
+  $('#plBody').innerHTML = `<div class="qlabel">${ic('mic')} Aussprache üben${hearBeta() ? ' (Beta)' : ''}</div>
+    <div class="pron"><div class="small mute">${esc(q.de)}</div>
+    <div class="ptext" id="pText">${speakText(q.text).split(/\s+/).map(t => `<span>${esc(t)}</span>`).join(' ')}</div>
+    <div class="row wrap" style="justify-content:center;gap:8px">${audioOK() ? sayB(false) + sayB(true) : ''}</div>
+    <button class="micbig" id="micBtn" aria-label="Nachsprechen">${ic('mic')}</button>
+    <p class="small mute" id="micTxt">${audioOK() ? 'Hör dir das Vorbild an. Dann tippe aufs Mikrofon und sprich nach.' : 'Tippe aufs Mikrofon und sprich den Text.'}</p>
+    <div id="pRes"></div></div>`;
+  $('#plFoot').innerHTML = `<div class="row"><button class="btn line" data-act="skip" style="flex:1">Gerade nicht</button><button class="btn" data-act="pronDone" id="nextBtn" style="flex:1" disabled>Weiter</button></div>`;
+  $('#micBtn').onclick = () => micListen(q, alts => pronResult(q, alts));
+  if (S.settings.autoAudio && audioOK()) speak(q.text);
+}
+function pronResult(q, alts) {
+  const lg = lang(), r = evalPron(q.text, alts, lg);
+  q.tries++; q.best = Math.max(q.best, r.score);
+  const p = Math.round(r.score * 100);
+  // Statistik: bestes und letztes Ergebnis pro Wort/Satz
+  const pr = LS().pr ||= {}; const o = pr[q.key] ||= { n: 0, best: 0, last: 0, tx: q.text };
+  o.n++; o.last = p; o.best = Math.max(o.best, p); o.tx = q.text; o.d = dkey();
+  save('p', lang());
+  $$('#pText span').forEach((s, i) => { s.className = r.tok[i] || ''; });
+  const good = r.score >= 0.85, mid = !good && r.score >= 0.5;
+  const head = good ? pick(['Sehr gut ausgesprochen!', 'Klingt gut – gut verständlich!', 'Super, das sitzt!']) : mid ? 'Fast! Achte auf die markierten Wörter.' : 'Das wurde noch nicht richtig erkannt.';
+  const bad = r.toks.map((t, i) => ({ t, s: r.tok[i], h: r.heard[i] })).filter(x => x.s && x.s !== 'ok');
+  const diffs = bad.slice(0, 4).map(x => `<div class="small">${x.h ? `„${esc(x.t)}“ – verstanden wurde „${esc(x.h)}“` : `„${esc(x.t)}“ wurde nicht erkannt`}</div>`).join('');
+  const tips = good ? [] : pronTips(bad.map(x => x.t), lg);
+  const tipHtml = tips.length ? tips.map(t => `<div class="tip">${ic('sparkle')}<span><b>${esc(t.w)}:</b> ${esc(t.t)}</span></div>`).join('')
+    : good ? '' : `<div class="tip">${ic('sparkle')}<span>Sprich in normalem Tempo und deutlich, ohne Pausen zwischen den Silben. Hör dir das Vorbild zuerst langsam an.</span></div>`;
+  $('#pRes').innerHTML = `<div class="fb ${good ? 'ok' : mid ? 'mid' : 'bad'}" style="text-align:left;margin-top:14px"><h3>${ic(good ? 'check' : 'repeat')} ${esc(head)} <span class="pscore">${p} %</span></h3>
+    <div class="small mute">Verstanden: „${esc(r.alt)}“</div>${good ? '' : diffs}${tipHtml}</div>`;
+  $('#micTxt').textContent = good ? 'Nochmal? Tippe aufs Mikrofon – oder weiter.' : 'Hör nochmal hin und versuch es erneut.';
+  const nb = $('#nextBtn'); nb.disabled = false; nb.classList.toggle('okb', good);
+  if (!good && S.settings.autoAudio && audioOK()) setTimeout(() => { if (P.cur === q && !HEAR) speak(q.text, { slow: true }); }, 900);
 }
 function renderMatch(q) {
   const cards = q.cards; const left = shuffle(cards), right = shuffle(cards);
@@ -962,6 +1214,16 @@ function finish() {
       <h2>${P.examGrade >= 5.5 ? 'Ausgezeichnet!' : P.examGrade >= 4 ? 'Bestanden!' : 'Noch nicht bestanden – aber du weisst jetzt, woran du arbeiten musst.'}</h2>
       <div class="res-kpi"><div><b>${pct(ok, P.q.length)}%</b><span>richtig</span></div><div><b>${ok}/${P.q.length}</b><span>Punkte</span></div><div><b>${fmtTime(secs)}</b><span>Zeit</span></div></div>${extra}${wrongList}
       ${wrong.length ? '<p class="small mute" style="margin-top:12px">Deine Fehler kommen automatisch in deine nächsten Wiederholungen.</p>' : ''}</div>`;
+  } else if (cfg.kind === 'pron') {
+    const rs = P.res.filter(r => r.q.type === 'pron');
+    const avg = rs.length ? rs.reduce((s, r) => s + (r.extra.pron || 0), 0) / rs.length : 0;
+    const weakP = rs.filter(r => (r.extra.pron || 0) < 0.85);
+    P.pronRedo = weakP.map(r => ({ type: 'pron', c: r.q.c, text: r.q.text, de: r.q.de, key: r.q.key }));
+    html = `<div class="res"><p class="mute">${esc(cfg.title)}</p><div class="ring" style="--p:${Math.round(avg * 100)}"><b>${Math.round(avg * 100)}%<small style="color:var(--mute)">verstanden</small></b></div>
+      <h2>${!rs.length ? 'Diesmal nichts aufgenommen.' : avg >= 0.85 ? 'Sehr gut verständlich!' : avg >= 0.6 ? 'Gut – ein paar Wörter noch üben.' : 'Dranbleiben – Nachsprechen macht den Unterschied.'}</h2>
+      <div class="res-kpi"><div><b>${rs.length}</b><span>geübt</span></div><div><b>+${P.xp}</b><span>XP</span></div><div><b>${fmtTime(secs)}</b><span>Zeit</span></div></div>
+      ${weakP.length ? `<h3 style="margin-top:22px;text-align:left">Noch üben</h3><div class="reslist">${weakP.map(r => `<div><b>${esc(r.q.text)}</b> <span class="mute tiny">· ${Math.round((r.extra.pron || 0) * 100)} %</span><br><span class="mute tiny">${esc(r.q.de)}</span></div>`).join('')}</div>` : ''}
+      <p class="tiny mute" style="margin-top:16px;text-align:left">${PRON_NOTE}</p></div>`;
   } else if (cfg.kind === 'blitz') {
     html = `<div class="res"><p class="mute">Blitz-Runde</p><div class="ring" style="--p:${Math.min(100, P.score * 4)}"><b>${P.score}<small style="color:var(--mute)">Punkte</small></b></div>
       <h2>${P.score >= (S.g.blitz || 0) && P.score > 0 ? 'Neuer Rekord!' : 'Rekord: ' + S.g.blitz}</h2><div class="res-kpi"><div><b>${pct(ok, n)}%</b><span>richtig</span></div><div><b>${P.maxCombo}</b><span>beste Serie</span></div><div><b>+${P.xp}</b><span>XP</span></div></div>${wrongList}</div>`;
@@ -972,9 +1234,9 @@ function finish() {
       <div class="card small" style="text-align:left">${ic('cal')} ${nextReviewText()}</div>${wrongList}</div>`;
   }
   $('#plBody').innerHTML = html; $('#plProg').style.width = '100%'; $('#plTimer').textContent = ''; $('#plCombo').innerHTML = '';
-  const wrongCards = [...new Set(wrong.map(r => r.q.c).filter(Boolean))];
+  const wrongCards = cfg.kind === 'pron' ? P.pronRedo : [...new Set(wrong.map(r => r.q.c).filter(Boolean))];
   P.wrongCards = wrongCards;
-  $('#plFoot').innerHTML = `<div class="stack">${wrongCards.length && cfg.kind !== 'placement' ? `<button class="btn ghost block" data-act="redoWrong">${ic('repeat')} Fehler jetzt üben (${wrongCards.length})</button>` : ''}<button class="btn block" data-act="closePlayer">${cfg.kind === 'placement' ? 'Los geht’s' : 'Fertig'}</button></div>`;
+  $('#plFoot').innerHTML = `<div class="stack">${wrongCards.length && cfg.kind !== 'placement' ? `<button class="btn ghost block" data-act="redoWrong">${ic('repeat')} ${cfg.kind === 'pron' ? 'Diese nochmal üben' : 'Fehler jetzt üben'} (${wrongCards.length})</button>` : ''}<button class="btn block" data-act="closePlayer">${cfg.kind === 'placement' ? 'Los geht’s' : 'Fertig'}</button></div>`;
 }
 function nextReviewText() {
   const C = cat(); const now = Date.now(); const tom = C.cards.filter(c => seen(c) && rec(c).due <= now + DAY).length;
@@ -982,7 +1244,7 @@ function nextReviewText() {
 }
 function closePlayer() {
   clearInterval(P.tick); P.ended = true;
-  stopSpeak();
+  stopSpeak(); stopHear(true);
   $('#player').classList.remove('on'); document.body.style.overflow = '';
   route();
 }
@@ -1053,11 +1315,12 @@ function renderUeben() {
       <div class="count" id="selCount">${n} Inhalte ausgewählt</div></div>
     <div class="grid2" style="margin-top:12px">
       <button class="tile big" data-act="mode" data-m="adaptive"><span class="ic">${ic('target')}</span><span style="flex:1"><b>Adaptives Training</b><br><span>Fragetypen werden mit deinem Können schwieriger</span></span>${ic('chev')}</button>
+      ${hearOK() ? `<button class="tile big alt" data-act="pron"><span class="ic">${ic('mic')}</span><span style="flex:1"><b>Aussprache-Trainer${hearBeta() ? ' (Beta)' : ''}</b><br><span>Nachsprechen – die App hört zu, zeigt Wort für Wort, was noch nicht klappt, und gibt Tipps</span></span>${ic('chev')}</button>` : ''}
       <button class="tile" data-act="mode" data-m="flash"><span class="ic">${ic('cards')}</span><b>Karteikarten</b><span>Selbst einschätzen, klug wiederholen</span></button>
       <button class="tile" data-act="mode" data-m="type"><span class="ic">${ic('pencil')}</span><b>Schreiben</b><span>Aktiv abrufen – der stärkste Lerneffekt</span></button>
       <button class="tile" data-act="mode" data-m="listen"><span class="ic">${ic('ear')}</span><b>Hören</b><span>Verstehen & Hördiktat</span></button>
       <button class="tile" data-act="mode" data-m="build"><span class="ic">${ic('build')}</span><b>Satzbau</b><span>Ganze Sätze zusammensetzen</span></button>
-      ${DICT ? `<button class="tile" data-act="mode" data-m="speak"><span class="ic">${ic('mic')}</span><b>Sprechen</b><span>Laut sagen statt tippen${lang() === 'nl' ? ' (Beta)' : ''}</span></button>` : ''}
+      ${hearOK() ? `<button class="tile" data-act="mode" data-m="speak"><span class="ic">${ic('chat')}</span><b>Sprechen</b><span>Übersetzen – laut sagen statt tippen${hearBeta() ? ' (Beta)' : ''}</span></button>` : ''}
       <button class="tile" data-act="mode" data-m="mix"><span class="ic">${ic('shuffle')}</span><b>Zufallsmix</b><span>Alles gemischt, jede Runde anders</span></button>
     </div>
     <div class="sechead"><h2>Schnell-Quiz</h2><span class="small mute">für zwischendurch</span></div>
@@ -1115,6 +1378,14 @@ function renderFortschritt() {
       <div class="card"><h3 style="color:var(--bad);margin-bottom:8px">Ausbaufähig</h3>${weak.length ? weak.map(x => `<button class="small" style="display:block;text-align:left;text-decoration:underline;min-height:32px" data-act="unit" data-id="${x.u.id}">${esc(x.u.title)} · <b>${Math.round(x.acc * 100)} %</b></button>`).join('') : '<p class="small mute">Nichts Auffälliges – stark!</p>'}</div></div>` : '<div class="card small mute">Nach ein paar Übungen siehst du hier, was dir leicht- und was dir schwerfällt.</div>'}
     ${skills.length ? `<div class="card" style="margin-top:10px"><h3 style="margin-bottom:10px">Fertigkeiten</h3>${skills.map(([k, [o, b2]]) => `<div class="mrow"><b>${SKILL_NAME[k] || k}</b><span>${pct(o, o + b2)} %</span><div class="stackbar"><i class="s4" style="width:${pct(o, o + b2)}%"></i></div></div>`).join('')}</div>` : ''}
     ${hard.length ? `<div class="sechead"><h2>Schwierigste Inhalte</h2><button class="small" style="color:var(--acc);font-weight:700;min-height:40px" data-act="target" data-f="hard">Üben</button></div><div class="card"><div class="wlist">${hard.map(c => `<div><span>${esc(c.k === 'g' ? c.q.replace('___', '…') : c.de)}</span><b>${esc(c.t)}</b></div>`).join('')}</div></div>` : ''}
+    ${(() => {
+      const prE = Object.values(LS().pr || {}); if (!prE.length) return '';
+      const avg = Math.round(prE.reduce((s, v) => s + (v.best || 0), 0) / prE.length);
+      const weakP = prE.filter(v => v.best < 85).sort((a, b) => a.best - b.best).slice(0, 6);
+      return `<div class="sechead"><h2>Aussprache</h2>${hearOK() ? `<button class="small" style="color:var(--acc);font-weight:700;min-height:40px" data-act="pron">Üben</button>` : ''}</div>
+        <div class="card"><div class="mrow"><b>${prE.length} ${prE.length === 1 ? 'Wort/Satz' : 'Wörter & Sätze'} geübt</b><span>Ø ${avg} % verstanden</span><div class="stackbar" style="grid-column:1/-1"><i class="s4" style="width:${avg}%"></i></div></div>
+        ${weakP.length ? `<p class="small mute" style="margin:6px 0 8px">Noch üben:</p><div class="wlist">${weakP.map(v => `<div><span>${esc(v.tx)}</span><b>${v.best} %</b></div>`).join('')}</div>` : '<p class="small mute">Alles gut verständlich – stark!</p>'}</div>`;
+    })()}
     <div class="sechead"><h2>Lernplan: nächste 7 Tage</h2><span class="small mute">fällige Wiederholungen</span></div>
     <div class="card"><div class="bars">${fc.map(f => `<div><em>${f.n || ''}</em><i class="${f.n ? '' : 'zero'}" style="height:${Math.max(4, f.n / maxFc * 100)}%"></i><span>${f.wd}</span></div>`).join('')}</div>
       <p class="small mute" style="margin-top:10px">Ich plane jede Wiederholung so, dass sie kurz vor dem Vergessen kommt (Spaced Repetition). Gut Gekonntes kommt seltener, Schwieriges öfter.</p></div>
@@ -1207,6 +1478,7 @@ function openSettings() {
     <div class="setrow"><div><b>Neue Inhalte pro Tag</b><small>Mehr = schneller, aber mehr Wiederholungen</small></div><select id="setNew">${[3, 5, 8, 10, 12, 15, 20, 25].map(x => `<option value="${x}">${x}</option>`).join('')}</select></div>
     <div class="setrow"><div><b>Prüfungsdatum</b><small>Der Coach plant dein Tempo danach</small></div><input type="date" id="setExam" value="${esc(s.examDate)}"></div>
     <div class="setrow"><div><b>Automatisch vorlesen</b><small>Wörter beim Lernen anhören</small></div>${sw('autoAudio', s.autoAudio)}</div>
+    ${hearOK() ? `<div class="setrow"><div><b>Aussprache im Tagestraining</b><small>Eine Nachsprech-Übung pro Training</small></div>${sw('pron', s.pron)}</div>` : ''}
     <div class="setrow"><div><b>Sprechtempo</b></div><select id="setRate"><option value="0.8">Langsam</option><option value="1">Normal</option><option value="1.15">Schnell</option></select></div>
     <div class="setrow"><div><b>Darstellung</b></div><select id="setTheme"><option value="system">Wie System</option><option value="light">Hell</option><option value="dark">Dunkel</option></select></div>
     <div class="setrow"><div><b>Einstufungstest</b><small>Niveau neu bestimmen</small></div><button class="btn ghost" style="min-height:44px;font-size:15px" data-act="placement">Starten</button></div>
@@ -1306,11 +1578,19 @@ const ACT = {
   acc: el => { const inp = $('#ans'); inp.value += el.dataset.a; inp.focus(); },
   giveup: () => { if (P.done) return; const inp = $('#ans'); if (inp) { inp.value = P.cur.c.t; inp.classList.add('bad'); inp.readOnly = true; } submit(false, 1, '', { user: '' }); },
   skip: () => { P.i++; next(); },
+  pronDone: () => {
+    const q = P.cur; if (!q || q.type !== 'pron' || !q.tries || P.done) return;
+    const ok = q.best >= 0.85; const k = LS().qs.aussprache ||= [0, 0]; k[ok ? 0 : 1]++;
+    submit(ok, null, '', { pron: q.best });
+  },
+  pron: () => startPron({ ...practiceSel }),
   flip: () => { $('#flash').classList.add('flip'); if (S.settings.autoAudio) speak(P.cur.c.t); $('#plFoot').innerHTML = `<div class="rate"><button class="r1" data-act="rate" data-g="1">Nochmal<span>&lt; 10 Min</span></button><button data-act="rate" data-g="2">Schwer<span>bald</span></button><button data-act="rate" data-g="3">Gut<span>später</span></button><button class="r4" data-act="rate" data-g="4">Einfach<span>viel später</span></button></div>`; },
   rate: el => { if (P.done) return; const g = +el.dataset.g; submit(g > 1, g, '', {}); },
   anaBack: () => { const A = P.ana; if (!A || P.done || !A.st.picked.length) return; const i = A.st.picked.pop(); $(`#letters .tok[data-i="${i}"]`).classList.remove('used'); A.draw(); },
   closePlayer: () => closePlayer(),
-  redoWrong: () => { const cs = P.wrongCards; closePlayer(); startSession({ title: 'Fehler üben', queue: shuffle(cs).map(c => qFor(c)), kind: 'practice' }); },
+  redoWrong: () => {
+    if (P.cfg.kind === 'pron') { const items = P.pronRedo; closePlayer(); return startPron({ items, title: 'Aussprache: nochmal' }); }
+    const cs = P.wrongCards; closePlayer(); startSession({ title: 'Fehler üben', queue: shuffle(cs).map(c => qFor(c)), kind: 'practice' }); },
   filter: el => { practiceSel.filter = el.dataset.f; $$('#filterSeg button').forEach(b => b.classList.toggle('on', b === el)); $('#selCount').textContent = filterCards(practiceSel.scope, practiceSel.filter).length + ' Inhalte ausgewählt'; },
   mode: el => { const m = el.dataset.m; const T = { adaptive: 'Adaptives Training', flash: 'Karteikarten', type: 'Schreiben', listen: 'Hören', build: 'Satzbau', speak: 'Sprechen', mix: 'Zufallsmix' }; if (m === 'listen' && !audioOK()) { toast('Audio ist hier nicht verfügbar.'); return; } practice({ ...practiceSel, mode: m, title: T[m], n: m === 'flash' ? 20 : 15 }); },
   quick: el => quickQuiz(+el.dataset.min),
@@ -1404,5 +1684,5 @@ window.claude?.hot?.snapshot?.(() => ({ tab: location.hash }));
 applySettings();
 route();
 initCaps();
-if (window.__SC_TEST) window.__T = { cur: () => P.cur, cat, checkTyped, clozeOf, buildOf, distract, anagramOf, core, norm, qFor, setLang: l => { S.settings.lang = l; }, cats };
+if (window.__SC_TEST) window.__T = { cur: () => P.cur, pq: () => P.q.map(q => q.type), evalPron, pronQ, pronTips, pronWords, cat, checkTyped, clozeOf, buildOf, distract, anagramOf, core, norm, qFor, setLang: l => { S.settings.lang = l; }, cats };
 })();
