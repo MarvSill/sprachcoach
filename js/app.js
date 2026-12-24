@@ -318,7 +318,7 @@ async function speak(text, opt = {}) {
     }
   }
   if (id !== speakSeq) return;
-  if (window.SCNative) { try { await window.SCNative.speak(text, L.sr, rate); } catch (e) { } return; }
+  if (window.SCNative) { try { await window.SCNative.speak(text, L.sr, rate, !!opt.tap); } catch (e) { } return; }
   if (!('speechSynthesis' in window)) return;
   const ss = window.speechSynthesis;
   try { ss.cancel(); } catch (e) { }
@@ -1564,7 +1564,7 @@ const ACT = {
   openDlgList: () => { const ds = DIALOGS[lang()]; openSheet(`<h2>Dialoge</h2><div style="margin-top:12px">${ds.map(D => `<button class="lesson" data-act="openDlg" data-id="${D.id}"><span class="mini" style="--p:${LS().dlg[D.id] ? 100 : 0}">${ic('ear')}</span><span class="t"><b>${esc(D.title)}</b><span>${D.lvl}</span></span>${ic('chev')}</button>`).join('')}</div>`); },
   learnMod: el => learnModule(cat().modById[el.dataset.id]),
   flashMod: el => practice({ scope: 'm:' + el.dataset.id, mode: 'flash', title: 'Karteikarten', n: 20 }),
-  say: el => speak(el.dataset.text, { slow: !!el.dataset.slow }),
+  say: el => speak(el.dataset.text, { slow: !!el.dataset.slow, tap: true }),
   flag: el => { const c = cat().byId[el.dataset.id]; const r = LS().items[c.id] ||= { n: 0 }; r.f = r.f ? 0 : 1; save(lang()); el.classList.toggle('on', !!r.f); el.innerHTML = ic('star') + (r.f ? ' Markiert' : ' Merken'); },
   flagList: el => { const c = cat().byId[el.dataset.id]; const r = LS().items[c.id] ||= { n: 0 }; r.f = r.f ? 0 : 1; save(lang()); el.classList.toggle('on', !!r.f); },
   explain: () => explainAI(),
@@ -1631,7 +1631,7 @@ const ACT = {
   onbPlace: el => { const s = +el.dataset.s; closeSheet(); if (s < 0) { LS().onb = true; LS().place = 'A0'; save(lang(), 'p'); checkAch(); location.hash = '#lernen'; route(); toast('Los geht’s! Starte mit dem Tagestraining.'); return; } startPlacement(s); },
   dlgPlay: el => playDialog(DIALOGS[lang()].find(d => d.id === el.dataset.id)),
   dlgTr: () => $('#dlg').classList.toggle('tr'),
-  dlgLine: el => { playDialog.run = (playDialog.run || 0) + 1; el.classList.toggle('show'); const D = DIALOGS[lang()].find(d => d.id === el.dataset.id); speak(D.lines[+el.dataset.i][1], { voice: D.lines[+el.dataset.i][0] === 'A' ? 'airy' : 'rounded' }); },
+  dlgLine: el => { playDialog.run = (playDialog.run || 0) + 1; el.classList.toggle('show'); const D = DIALOGS[lang()].find(d => d.id === el.dataset.id); speak(D.lines[+el.dataset.i][1], { tap: true, voice: D.lines[+el.dataset.i][0] === 'A' ? 'airy' : 'rounded' }); },
   dlgAns: el => { const D = DIALOGS[lang()].find(d => d.id === el.dataset.id); const qi = +el.dataset.q, oi = +el.dataset.o; const box = el.parentElement; if (box.classList.contains('locked')) return; box.classList.add('locked'); const ok = oi === D.q[qi][2]; el.classList.add(ok ? 'ok' : 'bad'); if (!ok) box.children[D.q[qi][2]].classList.add('ok'); const d = day(); d[ok ? 'ok' : 'bad']++; if (ok) addXP(10); const q = LS().qs.lesen ||= [0, 0]; q[ok ? 0 : 1]++; LS().dlg[D.id] = dkey(); save('p', lang()); checkAch(); },
 };
 document.addEventListener('click', e => {

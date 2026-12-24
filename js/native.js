@@ -83,12 +83,46 @@
   }
   sb?.auth.onAuthStateChange((_ev, session) => { user = session?.user || null; });
 
-  // Vorlesen mit der Android-Sprachausgabe
-  const TTSP = Plugins.TextToSpeech;
-  // queueStrategy 0 = vorherige Ansage sofort abbrechen (nichts in die Warteschlange)
-  async function speak(text, langCode, rate) {
-    if (!TTSP) return;
-    await TTSP.speak({ text, lang: langCode, rate: rate || 1, pitch: 1, volume: 1, category: 'ambient', queueStrategy: 0 });
+  // Vorlesen mit der Android-Sprachausgabe (VorlesenPlugin.java)
+  const TTSP = Plugins.Vorlesen;
+  let told = false, toldMuted = 0;
+  // tapped = Knopf angetippt (nicht automatisch vorgelesen): dann bei Problemen immer Hilfe zeigen
+  async function speak(text, langCode, rate, tapped) {
+    try {
+      if (!TTSP) throw { code: 'failed' };
+      const r = await TTSP.speak({ text, lang: langCode, rate: rate || 1 });
+      if (r && r.muted && (tapped || !toldMuted)) { toldMuted = 1; note('Medienlautstärke ist auf 0 – bitte lauter stellen'); }
+    } catch (e) {
+      if (!tapped && told) return;
+      told = true;
+      voiceHelp(langCode, e && e.code);
+    }
+  }
+  let noteT;
+  function note(t) {
+    const el = document.getElementById('toast'); if (!el) return;
+    el.textContent = t; el.classList.add('on'); clearTimeout(noteT); noteT = setTimeout(() => el.classList.remove('on'), 3500);
+  }
+  function voiceHelp(langCode, code) {
+    if (document.getElementById('voiceHelp')) return;
+    const name = /^nl/.test(langCode) ? 'niederländische' : 'englische';
+    const el = document.createElement('div'); el.id = 'voiceHelp';
+    el.style.cssText = 'position:fixed;inset:0;z-index:80;background:rgba(0,0,0,.55);display:grid;place-items:center;padding:20px;overflow-y:auto';
+    el.innerHTML = `<div role="dialog" aria-modal="true" aria-labelledby="vhT" style="background:var(--bg);color:var(--ink);border-radius:22px;padding:22px;max-width:420px;width:100%;display:grid;gap:12px">
+      <h2 id="vhT">${code === 'no_voice' ? `Die ${name} Stimme fehlt` : 'Vorlesen hat nicht geklappt'}</h2>
+      <p>${code === 'no_voice' ? `Dein Handy hat noch keine ${name} Stimme.` : `Die ${name} Stimme deines Handys antwortet nicht.`} So behebst du das:</p>
+      <ol style="margin:0;padding-left:20px;display:grid;gap:6px"><li>„Stimme laden“ antippen und die Sprache herunterladen.</li><li>Geht das nicht: „Google-Sprachdienst holen“ installieren oder aktualisieren.</li><li>Zurück in die App und nochmals „Anhören“ drücken.</li></ol>
+      <button class="btn block" data-w="voices">Stimme laden</button>
+      <button class="btn ghost block" data-w="google">Google-Sprachdienst holen</button>
+      <button class="btn line block" data-w="settings">Sprachausgabe-Einstellungen</button>
+      <button class="btn ghost block" data-w="">Schliessen</button></div>`;
+    el.onclick = e => {
+      const b = e.target.closest('button');
+      if (!b && e.target !== el) return;
+      el.remove();
+      if (b && b.dataset.w && TTSP) TTSP.openHelp({ what: b.dataset.w }).catch(() => { });
+    };
+    document.body.appendChild(el);
   }
 
   // Zuhören mit der Spracherkennung des Handys (für das Aussprache-Training).
@@ -119,6 +153,7 @@
 
   // Zurück-Taste
   Plugins.App?.addListener?.('backButton', () => {
+    const vh = document.getElementById('voiceHelp'); if (vh) { vh.remove(); return; }
     if (document.getElementById('login')) { Plugins.App.minimizeApp?.(); return; }
     if (window.SCBack && window.SCBack()) return;
     Plugins.App.minimizeApp?.();
